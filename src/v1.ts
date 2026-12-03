@@ -24,6 +24,18 @@ type V1State = {
 
 const _state: V1State = {};
 
+// v1/v6 timestamps are 60 bits: `msecs * 10000 + nsecs` 100-ns intervals since
+// the Gregorian epoch.  These are the largest representable `msecs` (in
+// Gregorian-epoch milliseconds) and the `nsecs` remainder at that point.
+// Computed as `(2^60 - 1) / 10000` and `(2^60 - 1) % 10000`.
+const MAX_GREGORIAN_MSECS = 115292150460684;
+const MAX_MSECS_NSECS = 6975;
+
+// The 14-bit clock sequence spans [0, 0x3fff]; `nsecs` is a sub-millisecond
+// 100-ns offset, so it spans [0, 9999].
+const MAX_CLOCK_SEQ = 0x3fff;
+const MAX_NSECS = 9999;
+
 function v1(
   options?: Version1Options,
   buf?: undefined,
@@ -178,9 +190,42 @@ function v1Bytes(
     node[0] |= 0x01;
   }
 
+  // Reject out-of-range inputs rather than silently truncating or zero-padding
+  // them while packing, which produced colliding ids for historical replays.
+  if (!Number.isInteger(nsecs) || nsecs < 0 || nsecs > MAX_NSECS) {
+    throw new RangeError(
+      `nsecs must be an integer between 0 and ${MAX_NSECS}, got ${nsecs}`,
+    );
+  }
+
+  if (!Number.isInteger(clockseq) || clockseq < 0 || clockseq > MAX_CLOCK_SEQ) {
+    throw new RangeError(
+      `clockseq must be an integer between 0 and ${MAX_CLOCK_SEQ}, got ${clockseq}`,
+    );
+  }
+
+  // `node` occupies exactly six bytes; anything shorter would be zero-padded
+  // and anything longer silently truncated, so require an exact-length value.
+  if (node.length !== 6) {
+    throw new RangeError(`node must be exactly 6 bytes, got ${node.length}`);
+  }
+
   // Offset to Gregorian epoch
   // https://www.rfc-editor.org/rfc/rfc9562.html#section-5.1-1
   msecs += 12219292800000;
+
+  // The timestamp must fit in 60 bits, otherwise the high bits would wrap
+  // around and collide with earlier ids.
+  if (
+    !Number.isSafeInteger(msecs) ||
+    msecs < 0 ||
+    msecs > MAX_GREGORIAN_MSECS ||
+    (msecs === MAX_GREGORIAN_MSECS && nsecs > MAX_MSECS_NSECS)
+  ) {
+    throw new RangeError(
+      'msecs/nsecs must pack into a 60-bit Gregorian timestamp',
+    );
+  }
 
   // The timestamp is `msecs * 10000 + nsecs`, which needs more precision than a
   // JS number has, so it is computed as a 32-bit low half and a 28-bit high
@@ -207,8 +252,9 @@ function v1Bytes(
   buf[offset++] = ((tmh >>> 24) & 0xf) | 0x10; // include version
   buf[offset++] = (tmh >>> 16) & 0xff;
 
-  // `clock_seq_hi_and_reserved` | variant
-  buf[offset++] = (clockseq >>> 8) | 0x80;
+  // `clock_seq_hi_and_reserved` | variant.  The clock sequence is 14 bits, so
+  // mask explicitly to its high 6 bits instead of shifting in stray high bits.
+  buf[offset++] = ((clockseq >>> 8) & 0x3f) | 0x80;
 
   // `clock_seq_low`
   buf[offset++] = clockseq & 0xff;

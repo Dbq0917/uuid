@@ -268,4 +268,85 @@ describe('v1', () => {
     assert.throws(() => v1({}, buf30, -1), RangeError);
     assert.throws(() => v1({}, buf30, 15), RangeError);
   });
+
+  test('throws RangeError for out-of-range clockseq', () => {
+    // clockseq is a 14-bit field, so values outside [0, 0x3fff] must be
+    // rejected instead of being silently truncated (which produced duplicate
+    // ids when replaying historical batches).
+    assert.throws(
+      () => v1({ ...RFC_OPTIONS, clockseq: 0x4000 }),
+      RangeError,
+      'clockseq above 0x3fff',
+    );
+    assert.throws(
+      () => v1({ ...RFC_OPTIONS, clockseq: 0x133c8 }),
+      RangeError,
+      'clockseq wider than 14 bits is truncated',
+    );
+    assert.throws(
+      () => v1({ ...RFC_OPTIONS, clockseq: -1 }),
+      RangeError,
+      'negative clockseq',
+    );
+
+    // In-range clockseq values, including both boundaries, are packed as-is
+    for (const clockseq of [0, 1, RFC_OPTIONS.clockseq, 0x3fff]) {
+      const bytes = parse(v1({ ...RFC_OPTIONS, clockseq }));
+      assert.equal(((bytes[8] & 0x3f) << 8) | bytes[9], clockseq);
+    }
+  });
+
+  test('throws RangeError for node values that are not 6 bytes', () => {
+    assert.throws(
+      () => v1({ ...RFC_OPTIONS, node: Uint8Array.of(1, 2, 3, 4) }),
+      RangeError,
+      '4-byte node would be zero-padded',
+    );
+    assert.throws(
+      () =>
+        v1({
+          ...RFC_OPTIONS,
+          node: Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8),
+        }),
+      RangeError,
+      '8-byte node would be truncated',
+    );
+
+    // A 6-byte node is written verbatim, byte-for-byte
+    const node = Uint8Array.of(0x9f, 0x68, 0xde, 0xce, 0xd8, 0x46);
+    assert.deepEqual(parse(v1({ ...RFC_OPTIONS, node })).slice(10), node);
+  });
+
+  test('throws RangeError for out-of-range nsecs and timestamps', () => {
+    assert.throws(
+      () => v1({ ...RFC_OPTIONS, nsecs: 10000 }),
+      RangeError,
+      'nsecs above the 10k 100-ns intervals per millisecond',
+    );
+    assert.throws(
+      () => v1({ ...RFC_OPTIONS, nsecs: -1 }),
+      RangeError,
+      'negative nsecs',
+    );
+
+    // The largest 60-bit Gregorian timestamp is reached at msecs
+    // 103072857660684 (unix epoch) with an nsecs remainder of at most 6975.
+    assert.doesNotThrow(() =>
+      v1({
+        ...RFC_OPTIONS,
+        msecs: 103072857660684,
+        nsecs: 6975,
+      }),
+    );
+    assert.throws(
+      () => v1({ ...RFC_OPTIONS, msecs: 103072857660685, nsecs: 0 }),
+      RangeError,
+      'msecs beyond the 60-bit timestamp range',
+    );
+    assert.throws(
+      () => v1({ ...RFC_OPTIONS, msecs: 103072857660684, nsecs: 6976 }),
+      RangeError,
+      'nsecs pushes the max msecs past 60 bits',
+    );
+  });
 });
